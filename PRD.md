@@ -515,8 +515,45 @@ The research report should be short and follow this outline:
 6. **Cost.** Teacher API cost, GPU hours, and the cost per accepted synthetic example.
 7. **Error analysis.** Representative failures, especially on rare, noisy, multi-intent, and out-of-scope inputs.
 8. **Limitations and future work.** Bitext is not an independent real-world test set; single random seed; about 1,000 synthetic examples only; deferred ablations; preference-based or reinforcement refinement.
+9. **AI use statement.** A short declaration of generative-AI use in writing, figures, and code, following section 12.6.
 
 A negative or null result for H1 is reported in the same structure.
+
+### 12.6 AI acknowledgement in the final report
+
+The final report must include a short AI-use statement. Check the destination's instructions first. Some universities now require declaring any AI use in application materials, including research proposals and writing samples. Where no policy is stated, follow the rules below.
+
+#### Spelling and grammar
+
+Most journal policies do not require disclosing basic spelling or grammar checks. For a PhD application, still add one short sentence. It costs nothing, shows integrity, and avoids doubt if an AI-text detector flags the writing.
+
+Example:
+
+> Generative AI (ChatGPT) was used only for spelling and grammar correction. All ideas, analysis, and text are the author's own.
+
+#### Figures and images
+
+| Figure type | Requirement |
+|---|---|
+| Results and data plots (charts, tables, metrics) | Never AI-generated. They must come from project code and data (ggplot2, matplotlib). This is a research-integrity issue. |
+| Architecture or method diagrams (agent pipeline, system design) | Draw them in draw.io, Excalidraw, TikZ, or Mermaid. Using AI to help write the Mermaid or TikZ code is acceptable; the author designs the content. |
+| Decorative or illustrative images | Do not include them. They look unprofessional in academic writing. |
+
+If an AI-generated image is used, label it in the caption ("Generated with …") and mention it in the AI-use statement.
+
+#### AI-assisted coding
+
+Using AI to write code is part of the research process and must be declared. In work on AI agents, this is a strength when the author's judgement is explicit:
+
+- State what was the author's and what the AI did: "I designed the agent architecture and evaluation; implementation was AI-assisted."
+- State how the code was checked: tests, manual review, and reproducible results.
+- Share the code with a README and a dependency lock (`pyproject.toml` or a requirements file) so reviewers can see that it runs.
+- The author must understand every part. Interviewers will ask why a choice was made and what happens in edge cases. Being unable to explain the code is the risk; the AI use itself is not.
+- Treating AI-assisted coding as part of the method, including where it helped and where it failed, is itself a valid research contribution.
+
+Example:
+
+> Code was developed with AI assistance (Claude Code / GitHub Copilot). The author designed the system architecture, experiments, and evaluation; all generated code was reviewed, tested, and validated by the author. Source code is available at [GitHub URL].
 
 ## 13. Success criteria
 
@@ -679,7 +716,7 @@ Notebooks should support exploration and communication; production pipeline logi
 
 - Run frozen evaluations on held-out and challenge sets.
 - Report sample counts and qualitative error analysis; full bootstrap/multi-seed stats are deferred if compute is limited.
-- Write the research report, including scope limitations.
+- Write the research report, including scope limitations and the AI-use statement (section 12.6).
 
 ### Phase 6: Deployment and publication
 
@@ -695,7 +732,7 @@ Notebooks should support exploration and communication; production pipeline logi
 - Fine-tuned student model and model card.
 - Frozen evaluation suite and challenge set.
 - Experiment dashboard or exported run report.
-- Research report containing methodology, results, deferred ablations (if any), limitations, and failure analysis.
+- Research report containing methodology, results, deferred ablations (if any), limitations, failure analysis, and an AI-use statement (section 12.6).
 - Inference demonstration if a trained artifact is available.
 - Exploratory notebook if useful for the report, not required.
 
@@ -713,4 +750,4 @@ Notebooks should support exploration and communication; production pipeline logi
 
 ## 21. Definition of done
 
-This study is complete when ingest and frozen partitions exist, a documented 100–200 example generation pilot and an approximately 1,000-example main synthetic set have been filtered, Conditions A, B, and E have been evaluated on the frozen held-out and challenge sets, main results can be reproduced from configuration files, and the research report states what was deferred (Condition C, volume ablations, a non-Bitext independent test, multi-seed statistics). The full research design in sections 11.1–11.2 remains a longer-term target and is not required for completion of this study.
+This study is complete when ingest and frozen partitions exist, a documented 100–200 example generation pilot and an approximately 1,000-example main synthetic set have been filtered, Conditions A, B, and E have been evaluated on the frozen held-out and challenge sets, main results can be reproduced from configuration files, and the research report states what was deferred (Condition C, volume ablations, a non-Bitext independent test, multi-seed statistics) and includes the AI-use statement in section 12.6. The full research design in sections 11.1–11.2 remains a longer-term target and is not required for completion of this study.
