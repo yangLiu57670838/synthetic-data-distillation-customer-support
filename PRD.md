@@ -2,11 +2,13 @@
 
 ## Synthetic-Data Distillation for Customer-Support Language Models
 
-**Status:** Draft 1.1  
+**Status:** Draft 1.2  
 **Project type:** Research  
 **Author:** Yang Liu  
 
-**Study scope:** a cost-constrained preliminary study (see section 11.4). The full experimental matrix in section 11.2 is deferred.  
+**Study scope:** a cost-constrained preliminary study (see section 11.4). The full experimental matrix in section 11.2 is deferred.
+
+**Revision 1.2:** Student QLoRA runs as Amazon SageMaker training jobs on one CUDA instance (section 11.5). Ingestion, partitioning, filtering, and teacher-API calls stay on the local machine.  
 
 ## 1. Executive summary
 
@@ -16,7 +18,7 @@ The system will use a curated customer-support dataset as the source of domain t
 
 Intended outputs include a reproducible data-generation pipeline, versioned datasets, a fine-tuned student model, an evaluation suite, and a research report.
 
-This revision limits the present study to a teacher-API pilot, approximately 1,000 main synthetic examples, and training conditions A, B, and E (D if compute budget remains). Volume, teacher-tier, and model-size ablations remain part of the full research design and are out of scope for the current budget.
+This revision limits the present study to a teacher-API pilot, approximately 1,000 main synthetic examples, and training conditions A, B, and E (D if compute budget remains). Student training is two SageMaker jobs with the same instance, container, and hyperparameters. Volume, teacher-tier, and model-size ablations remain part of the full research design and are out of scope for the current budget.
 
 ## 2. Problem statement
 
@@ -264,7 +266,7 @@ Student-selection requirements:
 ### 9.3 Fine-tuning method: QLoRA instead of full-parameter fine-tuning
 
 **Why not full-parameter fine-tuning:**
-Full-parameter fine-tuning updates all ~1.5 billion weights. This requires storing the model weights, the gradients, and the Adam optimizer states (two momentum tensors per parameter) simultaneously in GPU VRAM. For a 1.5B model in float16 this is approximately 24–48 GB of VRAM. Available GPU infrastructure (CUDA GPU via cloud notebook) typically has 16–40 GB, making full-parameter fine-tuning impractical or unstable at this scale. Full-parameter fine-tuning also risks catastrophic forgetting of the base model's general language capabilities.
+Full-parameter fine-tuning updates all ~1.5 billion weights. This requires storing the model weights, the gradients, and the Adam optimizer states (two momentum tensors per parameter) simultaneously in GPU VRAM. For a 1.5B model in float16 this is approximately 24–48 GB of VRAM. The planned training instance is a single T4 (16 GB) or a single L4 (24 GB), so full-parameter fine-tuning does not fit. Full-parameter fine-tuning also risks catastrophic forgetting of the base model's general language capabilities.
 
 **LoRA without quantization:**
 Standard LoRA adds the same small trainable matrices (ΔW = A × B) but loads base model weights in their original float16 precision. For a 1.5B model the base weights alone occupy ~3 GB, but the Adam optimizer states and activations still push total VRAM to ~12–20 GB. Standard LoRA is feasible on a 16–24 GB GPU but leaves little headroom for larger batch sizes or longer sequences.
@@ -294,6 +296,7 @@ For this project QLoRA is the correct choice because:
 - The 5–15% slower step speed is acceptable given the small training set (~20–21k rows, 2–3 epochs).
 - The small accuracy gap from 4-bit quantization is not meaningful for the B vs E comparison, because both conditions use the same quantization.
 - The adapter artifact is the same size as standard LoRA and can be shared in the same way.
+- `bitsandbytes` QLoRA requires CUDA. Training therefore runs as a SageMaker training job (section 11.5). The local machine, including Apple Silicon, does not run QLoRA.
 
 The resulting adapter is approximately 20–80 MB regardless of the base model size. For this project the central experiment varies training data (Conditions B vs E), not architecture, so an equivalent and reproducible fine-tuning method across conditions is more important than maximizing absolute performance in any single run.
 
@@ -411,20 +414,21 @@ For this study, use **one locked student training recipe** (learning rate, epoch
 | Learning rate | `2e-4`, cosine schedule, warmup ratio `0.03` |
 | Optimizer | `paged_adamw_8bit` |
 | Epochs | `2` (maximum `3`); keep the best epoch by validation macro-F1 |
-| Per-device batch size | `8` on a T4; `16` on an L4 or A100 |
-| Gradient accumulation | `4` on a T4; `2` on an L4 or A100 (effective batch size 32 in both cases) |
+| Per-device batch size | `8` on a T4; `16` on an L4 |
+| Gradient accumulation | `4` on a T4; `2` on an L4 (effective batch size 32 in both cases) |
 | Max sequence length | `512` tokens |
-| Precision | `fp16` on a T4 (no bf16 support); `bf16` on an L4 or A100 |
+| Precision | `fp16` on a T4 (no bf16 support); `bf16` on an L4 |
 | Gradient checkpointing | Enabled |
 | LoRA | `r = 8`, `lora_alpha = 16`, `lora_dropout = 0.05` (see section 9.3) |
 | Random seed | `42` |
+| Training job | SageMaker `ml.g4dn.xlarge` for every student run in this study. `ml.g6.xlarge` is allowed only when every run uses it (section 11.5) |
 
 Rationale:
 
 - **Sequence length.** A Bitext example is roughly 12 tokens of customer message and 150 tokens of reply, plus chat-template overhead, giving about 200–250 tokens. A limit of 512 covers this without wasting memory. Confirm with student-tokenizer length statistics before locking.
 - **Run length.** About 20,000 training rows at an effective batch size of 32 is about 625 optimiser steps per epoch, or about 1,250 steps over 2 epochs.
 - **Learning rate.** LoRA adapters typically need a higher learning rate than full fine-tuning; `1e-4` to `2e-4` is the usual range. If validation loss is unstable in the pilot, lower it to `1e-4` and apply the same value to every condition.
-- **Effective batch size.** Holding the effective batch size at 32 keeps results comparable if Conditions B and E are trained on different GPU types.
+- **Effective batch size.** Conditions B and E use one SageMaker instance type, so they share one batch-size column from this table. The T4 and L4 columns both target an effective batch size of 32, which keeps a T4 study comparable with an L4 study. Mixing a T4 run and an L4 run inside this study is not allowed.
 
 **Training-length decision for Conditions B and E:**
 
@@ -441,11 +445,12 @@ Option 1 is preferred for this study because the step difference is small and re
 - Record validation loss and validation macro-F1 at the end of every epoch.
 - Select the epoch with the best validation macro-F1 as the checkpoint used for frozen held-out and challenge evaluation.
 - Saving a checkpoint at every epoch end is recommended so the best epoch can be reloaded without retraining; delete non-best checkpoints after selection to save disk.
-- Trained adapters should be pushed to a version-controlled store (e.g. Hugging Face Hub private repo) rather than relying on ephemeral GPU session storage.
+- Each SageMaker training job writes epoch checkpoints to Amazon S3. After the best epoch is selected, keep that adapter and delete the other epoch checkpoints.
+- Publish the selected adapter to a version-controlled store (for example a private Hugging Face Hub repo) when the licence allows. Studio notebook disk is not the store of record.
 
 ### 11.4 Cost-constrained execution plan
 
-Teacher generation uses an **API**. Local development hardware runs ingestion, partitioning, and API orchestration. Student QLoRA requires a CUDA GPU when available; a 16GB unified-memory workstation is not the training target.
+Teacher generation uses an **API**, called from the local machine. The local machine also runs ingestion, partitioning, and filtering. Student QLoRA does not run locally: it runs as SageMaker training jobs on one CUDA instance (section 11.5). A 16 GB unified-memory workstation is not the training target.
 
 | Stage | Volume | Notes |
 |---|---|---|
@@ -453,14 +458,73 @@ Teacher generation uses an **API**. Local development hardware runs ingestion, p
 | Main generation | **approximately 1,000** raw examples (up to **2,000** if measured unit cost permits) | Draw seeds only from `seed_train`; generate about 20–25% extra so filtering can still leave about 800–1,000 accepted rows |
 | Filtering | Deterministic checks required; model-based judging if budget permits | Keep rejected rows for analysis |
 | Human review | Small stratified sample of the 1k set | Record agreement; a full labelling pass is not required for this study |
-| Training runs | **A** (evaluation only) + **B** + **E**; **D** if compute remains | Same hyperparameters; only the data mixture changes |
-| Evaluation | Frozen validation, Bitext held-out test, and challenge set | Independent non-Bitext test remains best-effort / future work if no external source exists |
+| Training runs | **A** (evaluation only) + **B** + **E**; **D** if compute remains | Separate SageMaker jobs; same instance, container, and hyperparameters; only the data mixture changes |
+| Evaluation | Frozen validation, Bitext held-out test, and challenge set | Same SageMaker instance type as training, as its own job. Independent non-Bitext test remains best-effort / future work if no external source exists |
 
 Do **not** generate the 5k / 10k / 20k volume ladder in this pass. Scale only after the 200-example pilot cost is known:
 
 ```text
 estimated_cost(N) ≈ (pilot_cost / n_pilot) × N
 ```
+
+### 11.5 Student training on SageMaker
+
+`bitsandbytes` QLoRA requires CUDA, so Conditions B and E run as Amazon SageMaker **training jobs**. The teacher API is not part of those jobs. The local machine prepares data and calls the teacher. SageMaker trains and evaluates the student, then stops.
+
+A long-lived SageMaker Studio GPU notebook is not the training environment. A notebook instance is billed while it is running, including when it is idle. A training job is billed per second only while that job runs.
+
+**Where each stage runs**
+
+| Stage | Where | Why it is there |
+|---|---|---|
+| Ingest, partition, manifests | Local | No GPU. The seed files are small. |
+| Teacher generation and optional judging | Teacher API, called locally | One-time data production. The teacher is not the deployed student. |
+| Deterministic filtering and human-review records | Local | CPU checks. Rejected rows stay with the project reports. |
+| Conditions B, E, and D if run | SageMaker training jobs | CUDA and `bitsandbytes`. One job per condition. |
+| Conditions A, B, and E evaluation | Separate SageMaker job on the same instance type | Latency is measured on one GPU class. Condition A does not train. |
+| Inference demo | Local, from the downloaded adapter | This study does not keep a SageMaker real-time endpoint. |
+
+**One instance and one container**
+
+Every student run in this study uses one instance type and one container. The default instance is `ml.g4dn.xlarge` (1× NVIDIA T4, 16 GB). That matches the T4 column of the locked recipe: fp16, per-device batch 8, gradient accumulation 4. `ml.g6.xlarge` (1× NVIDIA L4, 24 GB) is allowed only when B, E, evaluation, and D if run all use it, with the L4 column: bf16, per-device batch 16, gradient accumulation 2.
+
+The container is a pinned training image. The experiment log records the image digest and the versions of PyTorch, Transformers, PEFT, TRL, and `bitsandbytes`. Each job runs this repository's training entry point and `configs/training/training.yaml`. The job for E differs from the job for B only in the training file it reads: `seed_train` alone, or `seed_train` plus the accepted synthetic rows.
+
+Multi-GPU, A100, and H100 instances are out of scope. This study trains a 1.5B QLoRA adapter for about 1,250 steps. A larger GPU raises the hourly rate without changing the B vs E comparison.
+
+**Inputs, checkpoints, and spot**
+
+Each job reads the frozen dataset manifest and jsonl from Amazon S3, and the student weights from the pinned Hugging Face revision recorded in that manifest. It writes an adapter checkpoint to S3 at the end of every epoch. The checkpoint with the best validation macro-F1 is the one used for held-out evaluation. The other epoch checkpoints are deleted after selection. Each adapter is about 20–80 MB.
+
+Managed Spot Training is allowed because those checkpoints are resumable. Budget the on-demand rate below. A finished spot job is a discount against that budget. An interrupted spot job resumes from the last S3 checkpoint rather than starting over.
+
+**Planning cost**
+
+Rates below are US East (N. Virginia) on-demand training prices from the AWS SageMaker price list in December 2026. Confirm the price list for the account's region before launch. Other regions cost more. Durations are planning estimates from the step count in section 11.3 (about 1,250 optimiser steps over 2 epochs). They are not measured runtimes. The first job also spends about 10 minutes pulling the container and the student weights.
+
+| Item | Planning figure |
+|---|---|
+| `ml.g4dn.xlarge` (T4) | $0.736 per hour |
+| `ml.g6.xlarge` (L4) | $1.127 per hour |
+| One of B or E on a T4, 2 epochs | about 2–4 hours, about $1.50–$3 |
+| B and E together on a T4 | about 4–8 hours, about $3–$6 |
+| Short recipe pilot, plus GPU evaluation of A, B, and E | about $2–$6 |
+| Study GPU total on a T4, on demand | about $6–$15 |
+| Studio `ml.g4dn.xlarge` left running | about $18 per day, including idle time |
+
+S3 storage for these adapters is negligible. An L4 study has a higher hourly rate and a shorter wall clock, so the dollar total stays in the same band if every run uses the L4.
+
+**Job order**
+
+1. Upload the frozen partitions, the accepted synthetic set, and their manifests to S3.
+2. Optional short Condition B pilot on the chosen instance. If validation loss is unstable, lower the learning rate to `1e-4` and lock that value before the full runs.
+3. Full Condition B training job.
+4. Full Condition E training job. Same instance, container, and hyperparameters.
+5. Condition D only if the GPU budget remains, with that same job specification.
+6. Evaluation job on the same instance type for the base model (A) and the selected B and E adapters, scored on the frozen held-out and challenge sets.
+7. Download the selected adapters for the local demo. Publish them to a versioned store when the licence allows.
+
+Record instance type, container digest, spot versus on-demand, wall-clock duration, and GPU dollars with the metrics in sections 12.3 and 12.5.
 
 ## 12. Evaluation plan
 
@@ -512,7 +576,7 @@ The research report should be short and follow this outline:
 3. **Data.** Bitext seed set, frozen partitions, challenge-set rationale, teacher prompt version, variation mix, and filtering results (generated, accepted, and rejected counts with reasons).
 4. **Training setup.** Student model, QLoRA configuration, the single locked hyperparameter recipe, pinned tokenizer, and best-epoch selection rule.
 5. **Results.** Conditions A, B, and E (and D if run) on the held-out test and challenge sets: macro-F1, per-intent results, and response-quality scores, with sample counts.
-6. **Cost.** Teacher API cost, GPU hours, and the cost per accepted synthetic example.
+6. **Cost.** Teacher API cost, SageMaker instance type, GPU hours, on-demand or spot, and the cost per accepted synthetic example.
 7. **Error analysis.** Representative failures, especially on rare, noisy, multi-intent, and out-of-scope inputs.
 8. **Limitations and future work.** Bitext is not an independent real-world test set; single random seed; about 1,000 synthetic examples only; deferred ablations; preference-based or reinforcement refinement.
 9. **AI use statement.** A short declaration of generative-AI use in writing, figures, and code, following section 12.6.
@@ -573,33 +637,45 @@ Initial target values, to be finalized after baseline measurement:
 ## 14. Technical architecture
 
 ```text
-Seed dataset
+LOCAL
+  Seed dataset
     ↓
-Ingestion and profiling
+  Ingestion and profiling
     ↓
-Seed selection and prompt construction
+  Seed selection and prompt construction
     ↓
-Teacher API generation
+TEACHER API (called from the local machine)
+  Synthetic generation
     ↓
-Raw synthetic-data store
+LOCAL
+  Raw synthetic-data store
     ↓
-Deterministic validation and deduplication
-  (length checks use pinned student tokenizer)
+  Deterministic validation and deduplication
+    (length checks use pinned student tokenizer)
     ↓
-Model-based and human quality review
+  Model-based and human quality review
     ↓
-Versioned accepted dataset
+  Versioned accepted dataset
     ↓
-Chat-template formatting with pinned student tokenizer
+  Upload manifests and jsonl to S3
     ↓
-QLoRA/SFT training
-  (frozen base model in 4-bit; train LoRA adapters only; rank r=8 default)
-  (log rank, alpha, dropout, target modules, tokenizer revision)
+SAGEMAKER TRAINING JOBS (one instance, one container; section 11.5)
+  Chat-template formatting with pinned student tokenizer
     ↓
-Frozen evaluation suite
-  (token-count metrics use same pinned tokenizer)
+  QLoRA/SFT training
+    (frozen base model in 4-bit; train LoRA adapters only; rank r=8 default)
+    (log rank, alpha, dropout, target modules, tokenizer revision)
     ↓
-Model registry and inference demo
+  Epoch checkpoints in S3; keep the best validation macro-F1 adapter
+    ↓
+SAGEMAKER EVALUATION JOB (same instance type, separate job)
+  Frozen evaluation suite
+    (token-count metrics use same pinned tokenizer)
+    ↓
+LOCAL
+  Download the selected adapters
+    ↓
+  Model registry and inference demo
 ```
 
 ### 14.1 Suggested implementation stack
@@ -607,7 +683,9 @@ Model registry and inference demo
 - Python.
 - Hugging Face Datasets and Transformers.
 - TRL and PEFT for SFT/QLoRA.
-- PyTorch and bitsandbytes where supported.
+- PyTorch and bitsandbytes in a pinned SageMaker CUDA training container.
+- Amazon SageMaker training jobs for student QLoRA and for GPU evaluation (section 11.5).
+- Amazon S3 for training inputs and epoch checkpoints.
 - Pydantic or JSON Schema for data validation.
 - sentence-transformers or embeddings for near-duplicate detection.
 - MLflow or Weights & Biases for experiment tracking.
@@ -678,7 +756,9 @@ Notebooks should support exploration and communication; production pipeline logi
 | Same model family generates and evaluates | Biased evaluation | Independent evaluator, deterministic metrics, human review |
 | Dataset licence is unclear or restrictive | Cannot publish artifacts | Licence audit and publish only permitted derivatives |
 | API costs exceed budget | Incomplete experiments | Pilot runs, token caps, batching, caching, tiered teachers |
-| Limited GPU availability | Training delays | QLoRA, small models, sampled experiments, checkpointing |
+| Limited GPU availability | Training delays | SageMaker training jobs on one T4; QLoRA; checkpoints in S3 |
+| B and E use different instances or images | A gain cannot be attributed to the synthetic data | One instance type, one container, and the locked recipe (section 11.5) |
+| Studio GPU notebook left running | The GPU bill continues while the notebook is idle | Use training jobs, which stop when the run ends. Budget about $6–$15 on demand for this study |
 | Student memorizes canned responses | Poor real-world behavior | Challenge set, paraphrase testing, response diversity analysis |
 | Results are negative | Perceived project failure | Pre-register hypotheses and present rigorous negative findings |
 
@@ -690,7 +770,7 @@ Notebooks should support exploration and communication; production pipeline logi
 - Ingest, profile, and document the seed dataset.
 - Define task taxonomy and response policy.
 - Freeze validation, independent test, and challenge sets.
-- Evaluate the base student and original-data SFT baseline.
+- Leave Condition A and Condition B for the SageMaker jobs in Phase 4. Phase 1 does not train.
 
 ### Phase 2: Synthetic-data pilot
 
@@ -707,10 +787,13 @@ Notebooks should support exploration and communication; production pipeline logi
 
 ### Phase 4: Fine-tuning and experiments
 
-- Train **B** and **E** (**D** if compute remains). Evaluate **A** without training.
-- For each run: save a checkpoint at the end of every epoch; record validation loss and macro-F1 per epoch; select the best-epoch checkpoint for held-out evaluation.
+- Upload frozen partitions and the accepted synthetic set to S3.
+- Train **B** and **E** as separate SageMaker training jobs on one instance type and one container (section 11.5). Default instance: `ml.g4dn.xlarge`. Run **D** only if the GPU budget remains, with the same job specification.
+- For each run: write a checkpoint to S3 at the end of every epoch; record validation loss and macro-F1 per epoch; select the best-epoch checkpoint for held-out evaluation.
+- Evaluate **A**, **B**, and **E** in a separate SageMaker job on that same instance type. Condition A does not train.
+- Do not train inside a long-lived Studio GPU notebook.
 - Skip volume and teacher-tier ablations.
-- Track hardware, cost, hyperparameters, and the single training-recipe seed.
+- Track instance type, container digest, spot versus on-demand, duration, GPU cost, hyperparameters, and the single training-recipe seed.
 
 ### Phase 5: Evaluation and analysis
 
@@ -720,7 +803,7 @@ Notebooks should support exploration and communication; production pipeline logi
 
 ### Phase 6: Deployment and publication
 
-- If a trained adapter is available, a small inference demo may be included.
+- If a trained adapter is available, download it from S3 and run the small inference demo locally. This study does not deploy a SageMaker real-time endpoint.
 - Publish model and dataset cards where licensing permits.
 - Documented repository with configurations sufficient to reproduce the main table.
 
@@ -744,10 +827,9 @@ Notebooks should support exploration and communication; production pipeline logi
 - Independent test-set source and human-review process (Bitext held-out is provisional).
 - Final response-policy specification.
 - Primary metric: macro-F1 and/or rubric response quality on frozen eval; do not require a 3-point gain at 1k scale.
-- Student training hardware: CUDA GPU for Conditions B and E; local development machine for ingest, partition, and API generation only.
 - Experiment-tracking and dataset-versioning tools.
 - Publication constraints imposed by seed-data and teacher-model licences.
 
 ## 21. Definition of done
 
-This study is complete when ingest and frozen partitions exist, a documented 100–200 example generation pilot and an approximately 1,000-example main synthetic set have been filtered, Conditions A, B, and E have been evaluated on the frozen held-out and challenge sets, main results can be reproduced from configuration files, and the research report states what was deferred (Condition C, volume ablations, a non-Bitext independent test, multi-seed statistics) and includes the AI-use statement in section 12.6. The full research design in sections 11.1–11.2 remains a longer-term target and is not required for completion of this study.
+This study is complete when ingest and frozen partitions exist, a documented 100–200 example generation pilot and an approximately 1,000-example main synthetic set have been filtered, Conditions B and E have been trained as SageMaker jobs on the same instance type and container (section 11.5), Conditions A, B, and E have been evaluated on the frozen held-out and challenge sets, main results can be reproduced from configuration files, and the research report states what was deferred (Condition C, volume ablations, a non-Bitext independent test, multi-seed statistics) and includes the AI-use statement in section 12.6. The full research design in sections 11.1–11.2 remains a longer-term target and is not required for completion of this study.
