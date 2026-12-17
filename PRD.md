@@ -459,7 +459,7 @@ Teacher generation uses an **API**, called from the local machine. The local mac
 | Filtering | Deterministic checks required; model-based judging if budget permits | Keep rejected rows for analysis |
 | Human review | Small stratified sample of the 1k set | Record agreement; a full labelling pass is not required for this study |
 | Training runs | **A** (evaluation only) + **B** + **E**; **D** if compute remains | Separate SageMaker jobs; same instance, container, and hyperparameters; only the data mixture changes |
-| Evaluation | Frozen validation, Bitext held-out test, and challenge set | Same SageMaker instance type as training, as its own job. Independent non-Bitext test remains best-effort / future work if no external source exists |
+| Evaluation | Frozen validation, Bitext held-out test, and challenge set | Local, from the downloaded adapter (section 11.5). SageMaker Model Monitor is not used. Independent non-Bitext test remains best-effort / future work if no external source exists |
 
 Do **not** generate the 5k / 10k / 20k volume ladder in this pass. Scale only after the 200-example pilot cost is known:
 
@@ -469,7 +469,7 @@ estimated_cost(N) ≈ (pilot_cost / n_pilot) × N
 
 ### 11.5 Student training on SageMaker
 
-`bitsandbytes` QLoRA requires CUDA, so Conditions B and E run as Amazon SageMaker **training jobs**. The teacher API is not part of those jobs. The local machine prepares data and calls the teacher. SageMaker trains and evaluates the student, then stops.
+`bitsandbytes` QLoRA requires CUDA, so Conditions B and E run as Amazon SageMaker **training jobs**. The teacher API is not part of those jobs. The local machine prepares data and calls the teacher. SageMaker trains the student, then stops. Quality evaluation and inference run locally from the downloaded adapter.
 
 A long-lived SageMaker Studio GPU notebook is not the training environment. A notebook instance is billed while it is running, including when it is idle. A training job is billed per second only while that job runs.
 
@@ -481,12 +481,13 @@ A long-lived SageMaker Studio GPU notebook is not the training environment. A no
 | Teacher generation and optional judging | Teacher API, called locally | One-time data production. The teacher is not the deployed student. |
 | Deterministic filtering and human-review records | Local | CPU checks. Rejected rows stay with the project reports. |
 | Conditions B, E, and D if run | SageMaker training jobs | CUDA and `bitsandbytes`. One job per condition. |
-| Conditions A, B, and E evaluation | Separate SageMaker job on the same instance type | Latency is measured on one GPU class. Condition A does not train. |
+| Conditions A, B, and E evaluation | Local, from the downloaded adapter | Quality metrics use the project's evaluation suite. Condition A is the base model with no adapter. |
+| GPU latency, throughput, and peak memory | Optional SageMaker job, same instance type as training | Only for the operational metrics in section 12.3. This is the project's evaluation script, not SageMaker Model Monitor. |
 | Inference demo | Local, from the downloaded adapter | This study does not keep a SageMaker real-time endpoint. |
 
 **One instance and one container**
 
-Every student run in this study uses one instance type and one container. The default instance is `ml.g4dn.xlarge` (1× NVIDIA T4, 16 GB). That matches the T4 column of the locked recipe: fp16, per-device batch 8, gradient accumulation 4. `ml.g6.xlarge` (1× NVIDIA L4, 24 GB) is allowed only when B, E, evaluation, and D if run all use it, with the L4 column: bf16, per-device batch 16, gradient accumulation 2.
+Every student run in this study uses one instance type and one container. The default instance is `ml.g4dn.xlarge` (1× NVIDIA T4, 16 GB). That matches the T4 column of the locked recipe: fp16, per-device batch 8, gradient accumulation 4. `ml.g6.xlarge` (1× NVIDIA L4, 24 GB) is allowed only when B, E, and D if run all use it, with the L4 column: bf16, per-device batch 16, gradient accumulation 2. The optional latency job, if run, uses that same instance.
 
 The container is a pinned training image. The experiment log records the image digest and the versions of PyTorch, Transformers, PEFT, TRL, and `bitsandbytes`. Each job runs this repository's training entry point and `configs/training/training.yaml`. The job for E differs from the job for B only in the training file it reads: `seed_train` alone, or `seed_train` plus the accepted synthetic rows.
 
@@ -508,8 +509,9 @@ Rates below are US East (N. Virginia) on-demand training prices from the AWS Sag
 | `ml.g6.xlarge` (L4) | $1.127 per hour |
 | One of B or E on a T4, 2 epochs | about 2–4 hours, about $1.50–$3 |
 | B and E together on a T4 | about 4–8 hours, about $3–$6 |
-| Short recipe pilot, plus GPU evaluation of A, B, and E | about $2–$6 |
-| Study GPU total on a T4, on demand | about $6–$15 |
+| Short recipe pilot | about $1 |
+| Optional T4 latency pass for A, B, and E | about $2–$6, only if section 12.3 GPU timings are required |
+| Study GPU total on a T4, on demand, without that latency pass | about $4–$8 |
 | Studio `ml.g4dn.xlarge` left running | about $18 per day, including idle time |
 
 S3 storage for these adapters is negligible. An L4 study has a higher hourly rate and a shorter wall clock, so the dollar total stays in the same band if every run uses the L4.
@@ -521,10 +523,17 @@ S3 storage for these adapters is negligible. An L4 study has a higher hourly rat
 3. Full Condition B training job.
 4. Full Condition E training job. Same instance, container, and hyperparameters.
 5. Condition D only if the GPU budget remains, with that same job specification.
-6. Evaluation job on the same instance type for the base model (A) and the selected B and E adapters, scored on the frozen held-out and challenge sets.
-7. Download the selected adapters for the local demo. Publish them to a versioned store when the licence allows.
+6. Download the selected adapters (about 20–80 MB each).
+7. Evaluate and run inference locally, as below.
+8. Optional latency job on the training instance type, only if the report needs T4 median and p95 latency, throughput, and peak GPU memory for A, B, and E.
 
-Record instance type, container digest, spot versus on-demand, wall-clock duration, and GPU dollars with the metrics in sections 12.3 and 12.5.
+**Local inference and evaluation**
+
+Download the selected LoRA adapter from S3. Load the pinned base student, `Qwen2.5-1.5B-Instruct`, and attach that adapter. Condition A is the base model with no adapter. Condition B and Condition E each use their own adapter. Score all three with this project's evaluation suite on the frozen held-out and challenge sets, with the same decoding settings. The research table (macro-F1, per-intent scores, and response and safety rubrics) comes from this local run. Local inference does not need `bitsandbytes` or CUDA.
+
+SageMaker Model Monitor is not used. Model Monitor watches live traffic on a deployed endpoint for drift. This study has no endpoint and scores a frozen test set once.
+
+Record instance type, container digest, spot versus on-demand, wall-clock duration, and GPU dollars with the metrics in sections 12.3 and 12.5. Publish the selected adapter to a versioned store when the licence allows.
 
 ## 12. Evaluation plan
 
@@ -668,14 +677,18 @@ SAGEMAKER TRAINING JOBS (one instance, one container; section 11.5)
     ↓
   Epoch checkpoints in S3; keep the best validation macro-F1 adapter
     ↓
-SAGEMAKER EVALUATION JOB (same instance type, separate job)
-  Frozen evaluation suite
-    (token-count metrics use same pinned tokenizer)
-    ↓
 LOCAL
-  Download the selected adapters
+  Download the selected adapters (about 20–80 MB)
     ↓
-  Model registry and inference demo
+  Load the pinned base student plus the adapter
+    (Condition A: base model only)
+    ↓
+  Frozen evaluation suite and inference demo
+    (same decoding settings; pinned student tokenizer)
+    (SageMaker Model Monitor is not used)
+    ↓
+OPTIONAL SAGEMAKER JOB (same instance type as training)
+  T4 latency, throughput, and peak GPU memory only
 ```
 
 ### 14.1 Suggested implementation stack
@@ -790,7 +803,7 @@ Notebooks should support exploration and communication; production pipeline logi
 - Upload frozen partitions and the accepted synthetic set to S3.
 - Train **B** and **E** as separate SageMaker training jobs on one instance type and one container (section 11.5). Default instance: `ml.g4dn.xlarge`. Run **D** only if the GPU budget remains, with the same job specification.
 - For each run: write a checkpoint to S3 at the end of every epoch; record validation loss and macro-F1 per epoch; select the best-epoch checkpoint for held-out evaluation.
-- Evaluate **A**, **B**, and **E** in a separate SageMaker job on that same instance type. Condition A does not train.
+- Download the selected adapters and evaluate **A**, **B**, and **E** locally (section 11.5). Do not use SageMaker Model Monitor. A SageMaker job on the training instance is optional and only for GPU latency, throughput, and peak memory.
 - Do not train inside a long-lived Studio GPU notebook.
 - Skip volume and teacher-tier ablations.
 - Track instance type, container digest, spot versus on-demand, duration, GPU cost, hyperparameters, and the single training-recipe seed.
